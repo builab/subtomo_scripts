@@ -42,6 +42,7 @@ built-in minimal MRC reader is used.
 import argparse
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -150,6 +151,15 @@ def make_preview(mrc_path, png_path, size=PREVIEW_SIZE, flip_y=True, rows_per_bi
     canvas.save(tmp, optimize=False)
     os.replace(tmp, png_path)  # atomic: never serve half-written files
     return png_path
+
+
+def _worker_init():
+    # Ctrl+C is handled by the main process, which then terminates workers.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        os.nice(10)  # keep the web UI responsive while previews are generated
+    except (OSError, AttributeError):
+        pass
 
 
 def _preview_job(args):
@@ -276,6 +286,22 @@ class App:
             self._load_previous()
         self.last_saved = None
         self.progress = {"total": 0, "done": 0, "errors": 0, "running": False}
+        self.executor = None
+
+    def kill_workers(self):
+        ex = self.executor
+        if ex is None:
+            return
+        procs = list((getattr(ex, "_processes", None) or {}).values())  # grab before shutdown clears it
+        for proc in procs:
+            try:
+                proc.kill()  # SIGKILL: workers are mid-numpy and only write via atomic rename
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _load_previous(self):
         loaded = 0
@@ -323,7 +349,9 @@ class App:
             t0 = time.time()
             print(f"[preview] generating {len(todo)} previews with {self.a.workers} workers -> {self.a.preview_dir}")
             jobs = {(self.mrc_path(s), self.png_path(s), not self.a.no_flip, self.a.rows_per_bin): s for s in todo}
-            with ProcessPoolExecutor(max_workers=self.a.workers) as ex:
+            ex = ProcessPoolExecutor(max_workers=self.a.workers, initializer=_worker_init)
+            self.executor = ex
+            try:
                 futs = {ex.submit(_preview_job, j): s for j, s in jobs.items()}
                 for fut in as_completed(futs):
                     _, err = fut.result()
@@ -335,6 +363,9 @@ class App:
                         self.png_set.add(futs[fut])
                     if block and self.progress["done"] % 100 == 0:
                         print(f"  {self.progress['done']}/{len(todo)}")
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+                self.executor = None
             self.progress["running"] = False
             print(f"[preview] done in {time.time() - t0:.1f} s")
 
@@ -803,9 +834,10 @@ def main():
     ap.add_argument("--output_dir", required=True, help="where edited .tomostar files are written")
     ap.add_argument("--preview_dir", default="tomostar_preview", help="PNG preview cache (default: tomostar_preview)")
     ap.add_argument("--preview_mode", default="concurrent", choices=["concurrent", "before", "only", "none"])
-    ap.add_argument("--workers", type=int, default=max(1, min(16, (os.cpu_count() or 2) - 1)),
-                    help="processes for preview generation")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--workers", type=int, default=8,
+                    help="processes for preview generation (default 8)")
+    ap.add_argument("--port", type=int, default=8765,
+                    help="preferred port; if busy, the next free port is used")
     ap.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to allow access from other machines")
     ap.add_argument("--fresh", action="store_true",
                     help="ignore files already in --output_dir and start with everything selected "
@@ -818,6 +850,18 @@ def main():
     a = ap.parse_args()
 
     app = App(a)
+
+    def quit_now(signum=None, frame=None):
+        print("\n[quit] stopping preview workers…")
+        app.kill_workers()
+        print("bye (all changes were already autosaved)")
+        sys.stdout.flush()
+        os._exit(0)  # don't wait for queued preview jobs
+
+    signal.signal(signal.SIGINT, quit_now)
+    signal.signal(signal.SIGTERM, quit_now)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, quit_now)  # SSH session closed
     n_img = sum(len(t.rows) for t in app.tomos.values())
     print(f"Loaded {len(app.tomos)} tomostar files, {n_img} tilt images")
 
@@ -828,15 +872,22 @@ def main():
     elif a.preview_mode == "concurrent":
         app.generate_previews(block=False)
 
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(app))
+    srv = None
+    for port in range(a.port, a.port + 100):
+        try:
+            srv = ThreadingHTTPServer((a.host, port), make_handler(app))
+            break
+        except OSError as e:
+            if e.errno not in (98, 48, 10048):  # EADDRINUSE on Linux / macOS / Windows
+                raise
+    if srv is None:
+        sys.exit(f"No free port found in {a.port}-{a.port + 99}")
+    if port != a.port:
+        print(f"[port] {a.port} is in use (another viewer still running?), using {port} instead")
+    a.port = port
     srv.daemon_threads = True
     print(f"\n  Open http://localhost:{a.port}   (Ctrl+C to quit)\n")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        if app.dirty:
-            print(f"\n[warn] quitting with {len(app.dirty)} unsaved file(s)")
-        print("bye")
+    srv.serve_forever()
 
 
 if __name__ == "__main__":
