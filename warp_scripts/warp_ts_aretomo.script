@@ -21,13 +21,13 @@ exe=AreTomo2
 # User-defined variables (edit these as needed)
 angpix=4.24             # Pixel size in Angstroms
 alignz=2500             # AlignZ in Angstroms
-patches="6x4"         # Patch
+patches="1x1"         # Patch should use 1x1 otherwise too long
 
 # Empty quote "" for all, 1 tomogram only  like "tomostar/SPEF1MT2_018.tomostar"
 input_data=""
 
 # Run WarpTools ts_etomo_fiducials with specified settings
-WarpTools ts_etomo_fiducials \
+WarpTools ts_aretomo \
   --settings "$settings" \
   --angpix "$angpix" \
   --alignz "$alignz" \
